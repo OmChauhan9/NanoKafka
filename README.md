@@ -13,6 +13,11 @@ This project is a way to study how Kafka works by running and changing a small v
 - Partitioning and replication
 - Wire protocols and network communication
 
+To learn how it works, read two documents:
+
+1. [EXPLANATION_AND_THEORY.md](EXPLANATION_AND_THEORY.md) explains the ideas behind each part: the partitioned log and its index, flushes and crash recovery, the framed wire protocol, coordination through ZooKeeper, the controller, replication, and the clients. It compares each part with Apache Kafka and ends with references.
+2. [WORKFLOW_AND_LIFECYCLE.md](WORKFLOW_AND_LIFECYCLE.md) follows a produce from the client to the leader's disk stage by stage, and lists every reply the brokers send. It has Mermaid sequence diagrams for replication, forwarding, topic creation, a consumer through a leader change, leader failover, a broker joining, and a controller election.
+
 ## Run a two-broker cluster
 
 You need JDK 11 or later, Maven 3.9 or later, and bash. Older Maven 3 releases are untested. The first build downloads dependencies, so it needs network access. Ports 2181, 9092, and 9093 must be free. Run every command from the repository root, so `cd` into it in each new terminal.
