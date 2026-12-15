@@ -85,10 +85,6 @@ final class RecordingBroker implements AutoCloseable {
         return Set.copyOf(acknowledged);
     }
 
-    int connectionsAccepted() {
-        return accepted.get();
-    }
-
     int mostConnectionsOpenAtOnce() {
         return mostOpen.get();
     }

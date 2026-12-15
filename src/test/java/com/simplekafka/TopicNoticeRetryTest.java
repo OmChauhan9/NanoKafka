@@ -96,7 +96,8 @@ class TopicNoticeRetryTest {
                 TestCluster.assertCreated(cluster.createAsync(1, "t" + i, 1, (short) 1));
             }
             Thread.sleep(3000);
-            assertTrue(scheduled.get() <= 4, scheduled.get() + " full syncs scheduled for broker 9");
+            int count = scheduled.get();
+            assertTrue(count >= 1 && count <= 4, count + " full syncs scheduled for broker 9");
         } finally {
             BROKER_LOGS.removeHandler(retries);
         }
