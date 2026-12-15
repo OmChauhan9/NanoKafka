@@ -72,6 +72,9 @@ public class SimpleKafkaBroker {
     private final Map<Integer, Long> fullSyncsRunning = new HashMap<>();
     // Full syncs that failed in a row, per broker, which sets the wait before the next.
     private final Map<Integer, Integer> failedSyncs = new HashMap<>();
+    // For each broker with a full sync scheduled after a failure, the registration it will go to. At most one
+    // waits per broker, however many notices it missed.
+    private final Map<Integer, Long> retriesPending = new HashMap<>();
     // Incremented each time this broker becomes controller, so a result from an earlier term is ignored.
     private long controllerTerm;
 
@@ -530,6 +533,7 @@ public class SimpleKafkaBroker {
                 syncedBrokers.clear();
                 fullSyncsRunning.clear();
                 failedSyncs.clear();
+                retriesPending.clear();
                 LOGGER.info("This broker is now the active controller");
 
                 // As controller, ensure all topics are properly replicated
@@ -639,6 +643,10 @@ public class SimpleKafkaBroker {
         for (Map.Entry<Integer, Long> broker : new ArrayList<>(brokerRegistrations.entrySet())) {
             int otherId = broker.getKey();
             long registration = broker.getValue();
+            if (retryPending(otherId, registration)) {
+                // The scheduled full sync sends every topic, these included, once its wait ends.
+                continue;
+            }
             if (!isSynced(otherId, registration) && !fullSyncRunning(otherId, registration)) {
                 startFullSync(otherId, registration);
             } else if (!reassignedTopics.isEmpty()) {
@@ -658,16 +666,22 @@ public class SimpleKafkaBroker {
         return running != null && running == registration;
     }
 
+    private boolean retryPending(int otherId, long registration) {
+        Long pending = retriesPending.get(otherId);
+        return pending != null && pending == registration;
+    }
+
     private void startFullSync(int otherId, long registration) {
         fullSyncsRunning.put(otherId, registration);
         sendNotices(otherId, registration, topics.keySet(), true);
     }
 
     /**
-     * Send the notices on an executor thread, then handle the result on clusterEvents. A full sync that reaches
-     * the broker's current registration marks the broker synced. Any failed notice starts another full sync.
+     * Send the notices on an executor thread, then handle the result on clusterEvents once the connection ends. A
+     * full sync that reaches the broker's current registration marks the broker synced. Any failed notice
+     * schedules another full sync. Returns whether the broker loaded every topic.
      */
-    private void sendNotices(int otherId, long registration, Collection<String> topicNames, boolean full) {
+    private Future<Boolean> sendNotices(int otherId, long registration, Collection<String> topicNames, boolean full) {
         long term = controllerTerm;
         Future<Boolean> sent = notifyBroker(otherId, topicNames);
         try {
@@ -687,6 +701,7 @@ public class SimpleKafkaBroker {
         } catch (RejectedExecutionException e) {
             LOGGER.log(Level.FINE, "Dropped topic notices after stop", e);
         }
+        return sent;
     }
 
     private void onNoticesSent(int otherId, long registration, long term, boolean full, boolean loaded) {
@@ -709,12 +724,17 @@ public class SimpleKafkaBroker {
 
     /**
      * The broker missed a notice, so it may hold a stale topic. Mark it not synced, and send it every topic again
-     * after a wait that doubles with each failure in a row, up to SYNC_RETRY_MAX_MILLIS.
+     * after a wait that doubles with each failed wait in a row, up to SYNC_RETRY_MAX_MILLIS. Notices missed while
+     * that wait runs are covered by it.
      */
     private void noticeMissed(int otherId, long registration) {
         syncedBrokers.remove(otherId);
         // A full sync on its way may have passed the missed topic already, so it no longer counts.
         fullSyncsRunning.remove(otherId);
+        if (retryPending(otherId, registration)) {
+            return;
+        }
+        retriesPending.put(otherId, registration);
         int failures = failedSyncs.merge(otherId, 1, Integer::sum);
         long delay = Math.min(SYNC_RETRY_MAX_MILLIS, SYNC_RETRY_MIN_MILLIS << Math.min(failures - 1, 5));
         long term = controllerTerm;
@@ -723,8 +743,12 @@ public class SimpleKafkaBroker {
     }
 
     private void retryFullSync(int otherId, long registration, long term) {
+        if (term != controllerTerm) {
+            return;
+        }
+        retriesPending.remove(otherId, registration);
         Long registered = brokerRegistrations.get(otherId);
-        if (term != controllerTerm || !isController.get() || registered == null || registered != registration
+        if (!isController.get() || registered == null || registered != registration
                 || isSynced(otherId, registration) || fullSyncRunning(otherId, registration)) {
             return;
         }
@@ -1367,10 +1391,12 @@ public class SimpleKafkaBroker {
             // Reply only after the other brokers load the topic, so a produce to any partition right after
             // success finds it. A broker that misses the deadline still gets success, because the topic is
             // already in ZooKeeper, and the controller sends that broker every topic again until it has them.
+            // A notice that fails, here or after the deadline, schedules a full sync for its broker.
             Map<Integer, Future<Boolean>> acks = new HashMap<>();
             for (int otherId : brokerIds) {
-                if (otherId != this.brokerId) {
-                    acks.put(otherId, notifyBroker(otherId, List.of(topic)));
+                Long registration = brokerRegistrations.get(otherId);
+                if (otherId != this.brokerId && registration != null) {
+                    acks.put(otherId, sendNotices(otherId, registration, List.of(topic), false));
                 }
             }
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
@@ -1383,10 +1409,6 @@ public class SimpleKafkaBroker {
                 }
                 if (!loaded) {
                     LOGGER.warning("Broker " + ack.getKey() + " did not confirm loading topic " + topic + " within 5 s");
-                    Long registration = brokerRegistrations.get(ack.getKey());
-                    if (registration != null) {
-                        noticeMissed(ack.getKey(), registration);
-                    }
                 }
             }
             return true;
