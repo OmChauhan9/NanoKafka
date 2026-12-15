@@ -31,7 +31,7 @@ class ProduceForwardingTest {
             int oldLeader = leaderOf(cluster.client(1));
             int newLeader = oldLeader == 1 ? 2 : 1;
             zk.setData("/topics/loop/partitions/0",
-                    (newLeader + ";" + oldLeader + ",").getBytes(StandardCharsets.UTF_8), -1);
+                    TestCluster.partitionData(newLeader, oldLeader), -1);
             assertEquals(0, cluster.request(oldLeader, Protocol.encodeTopicNotification("loop")).get());
             assertEquals(newLeader, leaderOf(cluster.client(oldLeader)), "leader named by broker " + oldLeader);
             assertEquals(oldLeader, leaderOf(cluster.client(newLeader)), "leader named by broker " + newLeader);

@@ -5,7 +5,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -34,13 +33,7 @@ class ControllerStopDuringCreateTest {
                     throw new UncheckedIOException(e);
                 }
             });
-            TestCluster.await("partition 20 of wide in ZooKeeper", () -> {
-                try {
-                    return zk.exists("/topics/wide/partitions/20", false) != null;
-                } catch (Exception e) {
-                    return false;
-                }
-            });
+            TestCluster.awaitNode(zk, "/topics/wide/partitions/20");
             cluster.stopBroker(1);
             created.handle((ignored, e) -> null).get();
             TestCluster.await("a new controller", () -> {
@@ -72,7 +65,7 @@ class ControllerStopDuringCreateTest {
                     CreateMode.PERSISTENT));
             for (int partition = 0; partition < 6; partition++) {
                 topic.add(Op.create("/topics/unseen/partitions/" + partition,
-                        ("1;" + (2 + partition % 2) + ",").getBytes(StandardCharsets.UTF_8), ZooDefs.Ids.OPEN_ACL_UNSAFE,
+                        TestCluster.partitionData(1, 2 + partition % 2), ZooDefs.Ids.OPEN_ACL_UNSAFE,
                         CreateMode.PERSISTENT));
             }
             zk.multi(topic);
