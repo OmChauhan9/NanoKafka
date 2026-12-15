@@ -109,21 +109,8 @@ public class SimpleKafkaBroker {
 
     /**
      * Tell a broker to load each topic, or reload its partition assignments, from ZooKeeper. The notices go one
-     * at a time over one connection, on an executor thread. Completes with true if the broker loaded every topic.
+     * at a time over one connection. Returns true if the broker loaded every topic.
      */
-    private Future<Boolean> notifyBroker(int brokerId, Collection<String> topicNames) {
-        BrokerInfo broker = clusterMetadata.get(brokerId);
-        if (broker == null) {
-            return CompletableFuture.completedFuture(false);
-        }
-        List<String> toSend = new ArrayList<>(topicNames);
-        try {
-            return executor.submit(() -> sendTopicNotices(brokerId, broker, toSend));
-        } catch (RejectedExecutionException e) {
-            return CompletableFuture.completedFuture(false);
-        }
-    }
-
     private boolean sendTopicNotices(int brokerId, BrokerInfo broker, List<String> topicNames) {
         boolean loadedAll = true;
         try (SocketChannel channel = Protocol.connect(broker.getHost(), broker.getPort(), NOTICE_TIMEOUT_MILLIS)) {
@@ -683,25 +670,18 @@ public class SimpleKafkaBroker {
      */
     private Future<Boolean> sendNotices(int otherId, long registration, Collection<String> topicNames, boolean full) {
         long term = controllerTerm;
-        Future<Boolean> sent = notifyBroker(otherId, topicNames);
+        BrokerInfo broker = clusterMetadata.get(otherId);
+        List<String> toSend = new ArrayList<>(topicNames);
         try {
-            executor.submit(() -> {
-                boolean loaded;
-                try {
-                    loaded = sent.get();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return;
-                } catch (ExecutionException e) {
-                    loaded = false;
-                }
-                boolean loadedAll = loaded;
-                queueClusterEvent(() -> onNoticesSent(otherId, registration, term, full, loadedAll), 0);
+            return executor.submit(() -> {
+                boolean loaded = broker != null && sendTopicNotices(otherId, broker, toSend);
+                queueClusterEvent(() -> onNoticesSent(otherId, registration, term, full, loaded), 0);
+                return loaded;
             });
         } catch (RejectedExecutionException e) {
             LOGGER.log(Level.FINE, "Dropped topic notices after stop", e);
+            return CompletableFuture.completedFuture(false);
         }
-        return sent;
     }
 
     private void onNoticesSent(int otherId, long registration, long term, boolean full, boolean loaded) {
