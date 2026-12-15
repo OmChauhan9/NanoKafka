@@ -4,13 +4,18 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ProtocolException;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Defines the wire protocol for Build Your Own Kafka
@@ -106,6 +111,64 @@ public class Protocol {
     /**
      * Read a 2-byte length followed by that many UTF-8 bytes.
      */
+    // Closes a channel whose exchange runs past its deadline, which ends a read blocked on it.
+    private static final ScheduledThreadPoolExecutor DEADLINES = newDeadlineTimer();
+
+    private static ScheduledThreadPoolExecutor newDeadlineTimer() {
+        ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1, runnable -> {
+            Thread thread = new Thread(runnable, "protocol-deadlines");
+            thread.setDaemon(true);
+            return thread;
+        });
+        timer.setRemoveOnCancelPolicy(true);
+        return timer;
+    }
+
+    /**
+     * Open a connection to host:port, giving up after timeoutMillis.
+     */
+    public static SocketChannel connect(String host, int port, long timeoutMillis) throws IOException {
+        SocketChannel channel = SocketChannel.open();
+        try {
+            channel.socket().connect(new InetSocketAddress(host, port), (int) timeoutMillis);
+            return channel;
+        } catch (IOException e) {
+            channel.close();
+            throw e;
+        }
+    }
+
+    /**
+     * Send one request on an open connection and read the reply. If the reply has not arrived within
+     * timeoutMillis, close the connection and throw SocketTimeoutException.
+     */
+    public static ByteBuffer exchange(SocketChannel channel, ByteBuffer request, long timeoutMillis) throws IOException {
+        ScheduledFuture<?> deadline = DEADLINES.schedule(() -> {
+            try {
+                channel.close();
+            } catch (IOException e) {
+                // Closing is all the deadline does; a failure leaves nothing more to try.
+            }
+        }, timeoutMillis, TimeUnit.MILLISECONDS);
+        try {
+            writeFrame(channel, request);
+            ByteBuffer response = readFrame(channel);
+            if (response == null) {
+                throw new IOException("No data received from broker");
+            }
+            return response;
+        } catch (ClosedChannelException e) {
+            if (deadline.isDone()) {
+                SocketTimeoutException timeout = new SocketTimeoutException("No reply within " + timeoutMillis + " ms");
+                timeout.initCause(e);
+                throw timeout;
+            }
+            throw e;
+        } finally {
+            deadline.cancel(false);
+        }
+    }
+
     public static String readString(ByteBuffer buffer) {
         byte[] bytes = new byte[buffer.getShort()];
         buffer.get(bytes);

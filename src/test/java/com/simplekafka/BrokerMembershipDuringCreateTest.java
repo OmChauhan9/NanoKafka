@@ -3,15 +3,12 @@ package com.simplekafka;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
 
 import org.apache.zookeeper.ZooKeeper;
 import org.junit.jupiter.api.Test;
@@ -26,11 +23,11 @@ class BrokerMembershipDuringCreateTest {
     void brokerThatJoinsDuringCreateLearnsTheTopic() throws Exception {
         try (TestCluster cluster = TestCluster.start(2);
                 ZooKeeper zk = cluster.openZooKeeper()) {
-            CompletableFuture<ByteBuffer> created = createAsync(cluster);
+            CompletableFuture<ByteBuffer> created = cluster.createAsync(1, "wide", 400, (short) 2);
             TestCluster.await("the controller to start building wide",
                     () -> Files.isDirectory(Path.of("data", "1", "wide")));
             cluster.addBroker(3);
-            assertCreated(created);
+            TestCluster.assertCreated(created);
 
             assertEquals(List.of(), cluster.awaitAgreementWithZooKeeper(zk, "wide", 1, 2, 3),
                     "brokers whose metadata for wide differs from ZooKeeper");
@@ -46,36 +43,14 @@ class BrokerMembershipDuringCreateTest {
     void brokerThatRestartsDuringCreateAgreesWithZooKeeperOnEveryLeader() throws Exception {
         try (TestCluster cluster = TestCluster.start(3);
                 ZooKeeper zk = cluster.openZooKeeper()) {
-            CompletableFuture<ByteBuffer> created = createAsync(cluster);
-            TestCluster.await("wide in ZooKeeper", () -> {
-                try {
-                    return zk.exists("/topics/wide/partitions/20", false) != null;
-                } catch (Exception e) {
-                    return false;
-                }
-            });
+            CompletableFuture<ByteBuffer> created = cluster.createAsync(1, "wide", 400, (short) 2);
+            TestCluster.awaitNode(zk, "/topics/wide/partitions/20");
             cluster.stopBroker(3);
             cluster.restartBroker(3);
-            assertCreated(created);
+            TestCluster.assertCreated(created);
 
             assertEquals(List.of(), cluster.awaitAgreementWithZooKeeper(zk, "wide", 1, 2, 3),
                     "brokers whose metadata for wide differs from ZooKeeper");
         }
-    }
-
-    private static CompletableFuture<ByteBuffer> createAsync(TestCluster cluster) {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return cluster.request(1, Protocol.encodeCreateTopicRequest("wide", 400, (short) 2));
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
-        });
-    }
-
-    private static void assertCreated(CompletableFuture<ByteBuffer> created) throws Exception {
-        ByteBuffer response = created.get(30, TimeUnit.SECONDS);
-        assertEquals(Protocol.CREATE_TOPIC_RESPONSE, response.get(), "response type");
-        assertEquals(0, response.get(), "create status");
     }
 }

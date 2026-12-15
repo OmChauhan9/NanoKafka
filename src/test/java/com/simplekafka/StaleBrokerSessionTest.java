@@ -6,7 +6,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.Set;
 
 import org.apache.zookeeper.CreateMode;
-import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.ZooDefs;
 import org.apache.zookeeper.ZooKeeper;
 import org.junit.jupiter.api.Test;
@@ -25,13 +24,7 @@ class StaleBrokerSessionTest {
             cluster.addBroker(1);
             deadSession.close();
 
-            TestCluster.await("broker 1 to re-register in ZooKeeper", () -> {
-                try {
-                    return zk.exists("/brokers/1", false) != null;
-                } catch (KeeperException | InterruptedException e) {
-                    return false;
-                }
-            });
+            TestCluster.awaitNode(zk, "/brokers/1");
             assertEquals(Set.of(1), cluster.client(1).getBrokers().keySet(), "broker 1 lists itself");
         }
     }

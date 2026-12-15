@@ -29,14 +29,24 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.Watcher;
+import org.apache.zookeeper.data.Stat;
 
 public class SimpleKafkaBroker {
     private static final Logger LOGGER = Logger.getLogger(SimpleKafkaBroker.class.getName());
     private static final String DATA_DIR = "data";
+    /** How long a broker has to connect and to answer each topic notice before the controller gives up. */
+    private static final long NOTICE_TIMEOUT_MILLIS = 10_000;
+    /** How long to wait before reading the broker list again after ZooKeeper failed a read. */
+    private static final long BROKER_LIST_RETRY_MILLIS = 1_000;
+    /** The first and the longest wait before sending every topic again to a broker that missed a notice. */
+    private static final long SYNC_RETRY_MIN_MILLIS = 1_000;
+    private static final long SYNC_RETRY_MAX_MILLIS = 30_000;
 
     private final int brokerId;
     private final String brokerHost;
@@ -52,8 +62,26 @@ public class SimpleKafkaBroker {
     // Broker changes, elections, rebalances and topic creation run here one at a time, so each sees the effects
     // of the last, and none runs on ZooKeeper's event thread.
     private final ScheduledExecutorService clusterEvents = Executors.newSingleThreadScheduledExecutor();
-    // The brokers this controller has sent every topic since it took over. Used only on clusterEvents.
-    private final Set<Integer> syncedBrokers = new HashSet<>();
+    // The rest of this block is used only on clusterEvents.
+    // The creation id (czxid) of each other broker's ZooKeeper node. It changes each time the broker registers
+    // again, which tells a broker that restarted apart from one that stayed.
+    private final Map<Integer, Long> brokerRegistrations = new HashMap<>();
+    // For each broker this controller has sent every topic since it took over, the registration they went to.
+    private final Map<Integer, Long> syncedBrokers = new HashMap<>();
+    // For each broker with every topic on its way, the registration they go to.
+    private final Map<Integer, Long> fullSyncsRunning = new HashMap<>();
+    // Full syncs that failed in a row, per broker, which sets the wait before the next.
+    private final Map<Integer, Integer> failedSyncs = new HashMap<>();
+    // Incremented each time this broker becomes controller, so a result from an earlier term is ignored.
+    private long controllerTerm;
+
+    private final AtomicInteger createsWaiting = new AtomicInteger();
+    // Set again by every read of /brokers, so a read that fails and is retried also restores the watch.
+    private final Watcher brokersWatcher = event -> {
+        if (event.getType() == Watcher.Event.EventType.NodeChildrenChanged) {
+            queueClusterEvent(this::onBrokersChanged, 0);
+        }
+    };
 
     public SimpleKafkaBroker(int brokerId, String host, int port, int zkPort) throws IOException {
         this.brokerId = brokerId;
@@ -77,21 +105,37 @@ public class SimpleKafkaBroker {
     }
 
     /**
-     * Tell a broker to load the topic, or reload its partition assignments, from ZooKeeper
+     * Tell a broker to load each topic, or reload its partition assignments, from ZooKeeper. The notices go one
+     * at a time over one connection, on an executor thread. Completes with true if the broker loaded every topic.
      */
-    private Future<Boolean> notifyBrokerOfTopic(int brokerId, String topic) {
+    private Future<Boolean> notifyBroker(int brokerId, Collection<String> topicNames) {
         BrokerInfo broker = clusterMetadata.get(brokerId);
-        if (broker == null)
+        if (broker == null) {
             return CompletableFuture.completedFuture(false);
+        }
+        List<String> toSend = new ArrayList<>(topicNames);
+        try {
+            return executor.submit(() -> sendTopicNotices(brokerId, broker, toSend));
+        } catch (RejectedExecutionException e) {
+            return CompletableFuture.completedFuture(false);
+        }
+    }
 
-        return executor.submit(() -> {
-            try {
-                return Protocol.call(broker.getHost(), broker.getPort(), Protocol.encodeTopicNotification(topic)).get() == 0;
-            } catch (IOException e) {
-                LOGGER.log(Level.WARNING, "Failed to notify broker " + brokerId + " about topic " + topic, e);
-                return false;
+    private boolean sendTopicNotices(int brokerId, BrokerInfo broker, List<String> topicNames) {
+        boolean loadedAll = true;
+        try (SocketChannel channel = Protocol.connect(broker.getHost(), broker.getPort(), NOTICE_TIMEOUT_MILLIS)) {
+            for (String topic : topicNames) {
+                ByteBuffer ack = Protocol.exchange(channel, Protocol.encodeTopicNotification(topic), NOTICE_TIMEOUT_MILLIS);
+                if (ack.get() != 0) {
+                    LOGGER.warning("Broker " + brokerId + " failed to load topic " + topic);
+                    loadedAll = false;
+                }
             }
-        });
+            return loadedAll;
+        } catch (IOException e) {
+            LOGGER.log(Level.WARNING, "Failed to notify broker " + brokerId + " about " + topicNames.size() + " topics", e);
+            return false;
+        }
     }
 
     /**
@@ -256,6 +300,11 @@ public class SimpleKafkaBroker {
         }
     }
 
+    /** Creates this broker has queued behind other cluster work and not yet started. Tests wait on it. */
+    public int createsWaiting() {
+        return createsWaiting.get();
+    }
+
     /**
      * Stop the broker server
      */
@@ -310,8 +359,8 @@ public class SimpleKafkaBroker {
             BrokerInfo selfInfo = new BrokerInfo(brokerId, brokerHost, brokerPort);
             clusterMetadata.put(brokerId, selfInfo);
 
-            // Watch for other brokers
-            zkClient.watchChildren("/brokers", brokerIds -> queueClusterEvent(this::onBrokersChanged, 0));
+            // Read the other brokers, which also sets the watch on the list
+            queueClusterEvent(this::onBrokersChanged, 0);
 
             LOGGER.info("Registered with ZooKeeper at " + zkClient.getConnectString());
         } catch (Exception e) {
@@ -352,11 +401,8 @@ public class SimpleKafkaBroker {
      * Handle changes in the broker list from ZooKeeper
      */
     private void onBrokersChanged() {
-        List<String> brokerIds;
-        try {
-            brokerIds = refreshBrokers();
-        } catch (KeeperException | InterruptedException e) {
-            LOGGER.log(Level.WARNING, "Failed to read the broker list", e);
+        List<String> brokerIds = readBrokersOrRetry(this::onBrokersChanged);
+        if (brokerIds == null) {
             return;
         }
 
@@ -377,45 +423,76 @@ public class SimpleKafkaBroker {
     }
 
     /**
-     * Read the registered brokers from ZooKeeper into clusterMetadata and return their ids.
+     * Read the broker list, or, if ZooKeeper fails the read, queue retry to run shortly and return null. The
+     * watch fired once for the change, so dropping the read would hide that change until the next one.
+     */
+    private List<String> readBrokersOrRetry(Runnable retry) {
+        try {
+            return refreshBrokers();
+        } catch (KeeperException e) {
+            LOGGER.log(Level.WARNING, "Failed to read the broker list, trying again in " + BROKER_LIST_RETRY_MILLIS
+                    + " ms", e);
+            queueClusterEvent(retry, BROKER_LIST_RETRY_MILLIS);
+            return null;
+        } catch (InterruptedException e) {
+            // stop() interrupts clusterEvents.
+            Thread.currentThread().interrupt();
+            return null;
+        }
+    }
+
+    /**
+     * Read the registered brokers from ZooKeeper into clusterMetadata and brokerRegistrations, set the watch on
+     * the list, and return their ids. A broker whose node is new since the last read is read again, because it
+     * may have restarted on another address before this broker saw it leave.
      */
     private List<String> refreshBrokers() throws KeeperException, InterruptedException {
-        List<String> brokerIds = zkClient.getChildren("/brokers");
+        List<String> brokerIds = zkClient.getChildren("/brokers", brokersWatcher);
         LOGGER.info("Current brokers: " + brokerIds);
 
-        // Update cluster metadata
         for (String id : brokerIds) {
             try {
-                int brokerId = Integer.parseInt(id);
-                if (!clusterMetadata.containsKey(brokerId)) {
-                    String brokerData = zkClient.getData("/brokers/" + id);
-                    String[] hostPort = brokerData.split(":");
-                    BrokerInfo info = new BrokerInfo(
-                            brokerId,
-                            hostPort[0],
-                            Integer.parseInt(hostPort[1]));
-                    clusterMetadata.put(brokerId, info);
-                    LOGGER.info("Added broker: " + info);
+                int otherId = Integer.parseInt(id);
+                if (otherId == brokerId) {
+                    continue;
                 }
-            } catch (Exception e) {
+                Stat node = new Stat();
+                String brokerData;
+                try {
+                    brokerData = zkClient.getData("/brokers/" + id, node);
+                } catch (KeeperException.NoNodeException e) {
+                    // It left after the list was read, which fires the watch again.
+                    continue;
+                }
+                Long known = brokerRegistrations.get(otherId);
+                if (known != null && known == node.getCzxid()) {
+                    continue;
+                }
+                String[] hostPort = brokerData.split(":");
+                BrokerInfo info = new BrokerInfo(otherId, hostPort[0], Integer.parseInt(hostPort[1]));
+                clusterMetadata.put(otherId, info);
+                brokerRegistrations.put(otherId, node.getCzxid());
+                LOGGER.info((known == null ? "Added broker: " : "Broker registered again: ") + info);
+            } catch (KeeperException | InterruptedException e) {
+                throw e;
+            } catch (RuntimeException e) {
                 LOGGER.log(Level.WARNING, "Failed to process broker info", e);
             }
         }
 
         // Remove brokers that have disappeared
         List<Integer> toRemove = new ArrayList<>();
-        for (Integer brokerId : clusterMetadata.keySet()) {
-            if (brokerId != this.brokerId && !brokerIds.contains(String.valueOf(brokerId))) {
-                toRemove.add(brokerId);
+        for (Integer otherId : clusterMetadata.keySet()) {
+            if (otherId != brokerId && !brokerIds.contains(String.valueOf(otherId))) {
+                toRemove.add(otherId);
             }
         }
 
-        for (Integer brokerId : toRemove) {
-            clusterMetadata.remove(brokerId);
-            LOGGER.info("Removed broker: " + brokerId);
+        for (Integer otherId : toRemove) {
+            clusterMetadata.remove(otherId);
+            brokerRegistrations.remove(otherId);
+            LOGGER.info("Removed broker: " + otherId);
         }
-        // Once back, a broker that left may hold state it read before changes nobody told it about.
-        syncedBrokers.retainAll(clusterMetadata.keySet());
         return brokerIds;
     }
 
@@ -449,11 +526,14 @@ public class SimpleKafkaBroker {
 
             if (becameController) {
                 isController.set(true);
+                controllerTerm++;
                 syncedBrokers.clear();
+                fullSyncsRunning.clear();
+                failedSyncs.clear();
                 LOGGER.info("This broker is now the active controller");
 
                 // As controller, ensure all topics are properly replicated
-                rebalancePartitions();
+                refreshAndRebalance();
             } else {
                 // Double-check the data
                 String controllerId = zkClient.getData(controllerPath);
@@ -483,9 +563,17 @@ public class SimpleKafkaBroker {
     }
 
     /**
-     * Move partitions led by a broker that left to a live replica, and tell the other brokers. A broker this
-     * controller has not synced since it took over gets every topic, because it may have read ZooKeeper before
-     * the latest create or reassignment and no notice since then went to it.
+     * Read the broker list, then rebalance. Runs again shortly if the read fails.
+     */
+    private void refreshAndRebalance() {
+        if (isController.get() && readBrokersOrRetry(this::refreshAndRebalance) != null) {
+            rebalancePartitions();
+        }
+    }
+
+    /**
+     * Load the topics in ZooKeeper, move partitions led by brokers that left, and tell the other brokers. Callers
+     * read the broker list first.
      */
     private void rebalancePartitions() {
         if (!isController.get()) {
@@ -493,63 +581,154 @@ public class SimpleKafkaBroker {
         }
 
         LOGGER.info("Rebalancing partitions across cluster");
-        try {
-            refreshBrokers();
-        } catch (KeeperException | InterruptedException e) {
-            LOGGER.log(Level.WARNING, "Failed to read the broker list", e);
-            return;
-        }
         // The previous controller may have created topics this broker never loaded.
         loadTopics();
+        syncBrokers(moveLeadersOffLostBrokers());
+    }
 
+    /**
+     * Move each partition led by a broker that left to a live replica, and return the topics that had one moved.
+     */
+    private Set<String> moveLeadersOffLostBrokers() {
         Set<String> reassignedTopics = new HashSet<>();
-        for (Map.Entry<String, List<Partition>> entry : topics.entrySet()) {
-            String topic = entry.getKey();
-            boolean reassigned = false;
+        for (String topic : new ArrayList<>(topics.keySet())) {
+            // A notice runs loadTopic on a request thread, which sets each leader from ZooKeeper under this lock.
+            // Holding it here keeps loadTopic from reading a leader before this move and setting it back after.
+            synchronized (this) {
+                for (Partition partition : topics.get(topic)) {
+                    int oldLeader = partition.getLeader();
+                    if (oldLeader != -1 && clusterMetadata.containsKey(oldLeader)) {
+                        continue;
+                    }
 
-            for (Partition partition : entry.getValue()) {
-                int oldLeader = partition.getLeader();
-                if (oldLeader != -1 && clusterMetadata.containsKey(oldLeader)) {
-                    continue;
+                    // Only replicas hold the partition's log, so the leader moves within the replica set. A dead
+                    // replica stays listed as a follower so it can lead again when it returns.
+                    List<Integer> replicas = new ArrayList<>();
+                    if (oldLeader != -1) {
+                        replicas.add(oldLeader);
+                    }
+                    replicas.addAll(partition.getFollowers());
+                    int newLeader = replicas.stream().filter(clusterMetadata::containsKey).findFirst().orElse(-1);
+                    if (newLeader == oldLeader) {
+                        continue;
+                    }
+                    replicas.remove(Integer.valueOf(newLeader));
+                    partition.setLeader(newLeader);
+                    partition.setFollowers(replicas);
+                    updatePartitionMetadata(topic, partition);
+                    reassignedTopics.add(topic);
+
+                    LOGGER.info("Reassigned partition " + partition.getId() +
+                            " of topic " + topic +
+                            " to leader " + newLeader +
+                            " with followers " + replicas);
                 }
-
-                // Only replicas hold the partition's log, so the leader moves within the replica set. A dead
-                // replica stays listed as a follower so it can lead again when it returns.
-                List<Integer> replicas = new ArrayList<>();
-                if (oldLeader != -1) {
-                    replicas.add(oldLeader);
-                }
-                replicas.addAll(partition.getFollowers());
-                int newLeader = replicas.stream().filter(clusterMetadata::containsKey).findFirst().orElse(-1);
-                if (newLeader == oldLeader) {
-                    continue;
-                }
-                replicas.remove(Integer.valueOf(newLeader));
-                partition.setLeader(newLeader);
-                partition.setFollowers(replicas);
-                updatePartitionMetadata(topic, partition);
-                reassigned = true;
-
-                LOGGER.info("Reassigned partition " + partition.getId() +
-                        " of topic " + topic +
-                        " to leader " + newLeader +
-                        " with followers " + replicas);
-            }
-
-            if (reassigned) {
-                reassignedTopics.add(topic);
             }
         }
+        return reassignedTopics;
+    }
 
-        for (int brokerId : clusterMetadata.keySet()) {
-            if (brokerId == this.brokerId) {
-                continue;
-            }
-            Collection<String> stale = syncedBrokers.add(brokerId) ? topics.keySet() : reassignedTopics;
-            for (String topic : stale) {
-                notifyBrokerOfTopic(brokerId, topic);
+    /**
+     * Tell each other broker about the reassigned topics. A broker this controller has not synced since it took
+     * over, or since the broker registered again, gets every topic instead, because it may have read ZooKeeper
+     * before the latest create or reassignment and no notice since then reached it.
+     */
+    private void syncBrokers(Set<String> reassignedTopics) {
+        syncedBrokers.keySet().retainAll(brokerRegistrations.keySet());
+        failedSyncs.keySet().retainAll(brokerRegistrations.keySet());
+        for (Map.Entry<Integer, Long> broker : new ArrayList<>(brokerRegistrations.entrySet())) {
+            int otherId = broker.getKey();
+            long registration = broker.getValue();
+            if (!isSynced(otherId, registration) && !fullSyncRunning(otherId, registration)) {
+                startFullSync(otherId, registration);
+            } else if (!reassignedTopics.isEmpty()) {
+                // A full sync on its way may have sent these topics before they moved.
+                sendNotices(otherId, registration, reassignedTopics, false);
             }
         }
+    }
+
+    private boolean isSynced(int otherId, long registration) {
+        Long synced = syncedBrokers.get(otherId);
+        return synced != null && synced == registration;
+    }
+
+    private boolean fullSyncRunning(int otherId, long registration) {
+        Long running = fullSyncsRunning.get(otherId);
+        return running != null && running == registration;
+    }
+
+    private void startFullSync(int otherId, long registration) {
+        fullSyncsRunning.put(otherId, registration);
+        sendNotices(otherId, registration, topics.keySet(), true);
+    }
+
+    /**
+     * Send the notices on an executor thread, then handle the result on clusterEvents. A full sync that reaches
+     * the broker's current registration marks the broker synced. Any failed notice starts another full sync.
+     */
+    private void sendNotices(int otherId, long registration, Collection<String> topicNames, boolean full) {
+        long term = controllerTerm;
+        Future<Boolean> sent = notifyBroker(otherId, topicNames);
+        try {
+            executor.submit(() -> {
+                boolean loaded;
+                try {
+                    loaded = sent.get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                } catch (ExecutionException e) {
+                    loaded = false;
+                }
+                boolean loadedAll = loaded;
+                queueClusterEvent(() -> onNoticesSent(otherId, registration, term, full, loadedAll), 0);
+            });
+        } catch (RejectedExecutionException e) {
+            LOGGER.log(Level.FINE, "Dropped topic notices after stop", e);
+        }
+    }
+
+    private void onNoticesSent(int otherId, long registration, long term, boolean full, boolean loaded) {
+        if (term != controllerTerm || !isController.get()) {
+            return;
+        }
+        boolean current = full && fullSyncsRunning.remove(otherId, registration);
+        Long registered = brokerRegistrations.get(otherId);
+        if (registered == null || registered != registration) {
+            // The broker left, or registered again and gets its own full sync.
+            return;
+        }
+        if (!loaded) {
+            noticeMissed(otherId, registration);
+        } else if (current) {
+            syncedBrokers.put(otherId, registration);
+            failedSyncs.remove(otherId);
+        }
+    }
+
+    /**
+     * The broker missed a notice, so it may hold a stale topic. Mark it not synced, and send it every topic again
+     * after a wait that doubles with each failure in a row, up to SYNC_RETRY_MAX_MILLIS.
+     */
+    private void noticeMissed(int otherId, long registration) {
+        syncedBrokers.remove(otherId);
+        // A full sync on its way may have passed the missed topic already, so it no longer counts.
+        fullSyncsRunning.remove(otherId);
+        int failures = failedSyncs.merge(otherId, 1, Integer::sum);
+        long delay = Math.min(SYNC_RETRY_MAX_MILLIS, SYNC_RETRY_MIN_MILLIS << Math.min(failures - 1, 5));
+        long term = controllerTerm;
+        LOGGER.warning("Broker " + otherId + " missed a topic notice; sending it every topic again in " + delay + " ms");
+        queueClusterEvent(() -> retryFullSync(otherId, registration, term), delay);
+    }
+
+    private void retryFullSync(int otherId, long registration, long term) {
+        Long registered = brokerRegistrations.get(otherId);
+        if (term != controllerTerm || !isController.get() || registered == null || registered != registration
+                || isSynced(otherId, registration) || fullSyncRunning(otherId, registration)) {
+            return;
+        }
+        startFullSync(otherId, registration);
     }
 
     /**
@@ -961,23 +1140,58 @@ public class SimpleKafkaBroker {
             return;
         }
 
-        // As controller, create the topic
-        if (isController.get()) {
-            ByteBuffer response;
-            try {
-                response = clusterEvents.submit(() -> createTopicAsController(topic, numPartitions, replicationFactor))
-                        .get();
-            } catch (RejectedExecutionException | ExecutionException e) {
-                LOGGER.log(Level.SEVERE, "Failed to create topic", e);
-                response = Protocol.encodeErrorResponse("Failed to create topic");
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-            Protocol.writeFrame(clientChannel, response);
-        } else {
-            // Forward to controller
+        if (!isController.get()) {
             forwardCreateTopicToController(clientChannel, topic, numPartitions, replicationFactor);
+            return;
+        }
+
+        CreateOutcome outcome;
+        try {
+            Future<CreateOutcome> queued = clusterEvents.submit(() -> {
+                createsWaiting.decrementAndGet();
+                return createTopicAsController(topic, numPartitions, replicationFactor);
+            });
+            createsWaiting.incrementAndGet();
+            outcome = queued.get();
+        } catch (RejectedExecutionException | ExecutionException e) {
+            LOGGER.log(Level.SEVERE, "Failed to create topic", e);
+            outcome = CreateOutcome.refused("Failed to create topic");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+
+        if (outcome == CreateOutcome.NOT_CONTROLLER) {
+            // A broker change queued ahead of the create took this broker's controller role.
+            forwardCreateTopicToController(clientChannel, topic, numPartitions, replicationFactor);
+        } else if (outcome.error != null) {
+            Protocol.sendErrorResponse(clientChannel, outcome.error);
+        } else {
+            ByteBuffer status = ByteBuffer.allocate(2);
+            status.put(Protocol.CREATE_TOPIC_RESPONSE);
+            status.put((byte) (outcome == CreateOutcome.CREATED ? 0 : 1));
+            status.flip();
+            Protocol.writeFrame(clientChannel, status);
+        }
+    }
+
+    /** What a create run on clusterEvents decided. */
+    private static final class CreateOutcome {
+        static final CreateOutcome CREATED = new CreateOutcome(null);
+        /** The checks passed but writing the topic failed. The client gets status 1. */
+        static final CreateOutcome FAILED = new CreateOutcome(null);
+        /** This broker stopped being the controller after the request was queued. */
+        static final CreateOutcome NOT_CONTROLLER = new CreateOutcome(null);
+
+        /** Set when the request was refused, and sent to the client as an error response. */
+        final String error;
+
+        private CreateOutcome(String error) {
+            this.error = error;
+        }
+
+        static CreateOutcome refused(String error) {
+            return new CreateOutcome(error);
         }
     }
 
@@ -985,26 +1199,24 @@ public class SimpleKafkaBroker {
      * Check and create a topic on clusterEvents, and return the reply. The checks, the partition assignment and
      * the brokers told about the topic all use the brokers registered in ZooKeeper when this runs.
      */
-    private ByteBuffer createTopicAsController(String topic, int numPartitions, short replicationFactor)
+    private CreateOutcome createTopicAsController(String topic, int numPartitions, short replicationFactor)
             throws IOException, KeeperException, InterruptedException {
+        if (!isController.get()) {
+            return CreateOutcome.NOT_CONTROLLER;
+        }
         refreshBrokers();
         if (replicationFactor > clusterMetadata.size()) {
-            return Protocol.encodeErrorResponse("Invalid topic configuration");
+            return CreateOutcome.refused("Invalid topic configuration");
         }
         int brokerIdWidth = clusterMetadata.keySet().stream().mapToInt(id -> String.valueOf(id).length()).max().orElse(1);
         if (createTopicRequestBytes(topic, numPartitions, replicationFactor, brokerIdWidth) > ZOOKEEPER_MAX_REQUEST_BYTES) {
-            return Protocol.encodeErrorResponse("Too many partitions: the topic's ZooKeeper nodes exceed the "
+            return CreateOutcome.refused("Too many partitions: the topic's ZooKeeper nodes exceed the "
                     + ZOOKEEPER_MAX_REQUEST_BYTES + "-byte limit of one ZooKeeper request");
         }
         if (nameTakenIgnoringCase(topic)) {
-            return Protocol.encodeErrorResponse("Topic already exists");
+            return CreateOutcome.refused("Topic already exists");
         }
-        boolean created = createTopic(topic, numPartitions, replicationFactor);
-        ByteBuffer status = ByteBuffer.allocate(2);
-        status.put(Protocol.CREATE_TOPIC_RESPONSE);
-        status.put((byte) (created ? 0 : 1));
-        status.flip();
-        return status;
+        return createTopic(topic, numPartitions, replicationFactor) ? CreateOutcome.CREATED : CreateOutcome.FAILED;
     }
 
     /**
@@ -1093,14 +1305,9 @@ public class SimpleKafkaBroker {
     }
 
     /**
-     * Create a new topic with the specified configuration
+     * Create a new topic with the specified configuration. Runs on clusterEvents, as the controller.
      */
     private boolean createTopic(String topic, int numPartitions, short replicationFactor) {
-        if (!isController.get()) {
-            LOGGER.warning("Only the controller can create topics");
-            return false;
-        }
-
         try {
             // Create topic directory
             String topicDir = DATA_DIR + File.separator + brokerId + File.separator + topic;
@@ -1116,16 +1323,12 @@ public class SimpleKafkaBroker {
             nodes.put(topicPath, "");
             nodes.put(topicPath + "/partitions", "");
 
-            // Create partitions
-            List<Partition> partitions = new ArrayList<>();
+            // Pick each partition's leader and followers
             List<Integer> brokerIds = new ArrayList<>(clusterMetadata.keySet());
+            List<Integer> leaders = new ArrayList<>();
+            List<List<Integer>> followerLists = new ArrayList<>();
 
             for (int i = 0; i < numPartitions; i++) {
-                int partitionId = i;
-                String partitionDir = topicDir + File.separator + partitionId;
-                new File(partitionDir).mkdirs();
-
-                // Select leader and followers
                 int leaderIndex = i % brokerIds.size();
                 int leaderId = brokerIds.get(leaderIndex);
 
@@ -1134,33 +1337,40 @@ public class SimpleKafkaBroker {
                     int followerIndex = (leaderIndex + j) % brokerIds.size();
                     followers.add(brokerIds.get(followerIndex));
                 }
-
-                // Create partition
-                Partition partition = new Partition(partitionId, leaderId, followers, partitionDir);
-                partitions.add(partition);
+                leaders.add(leaderId);
+                followerLists.add(followers);
 
                 // Store partition metadata in ZooKeeper
-                String partitionPath = topicPath + "/partitions/" + partitionId;
                 String partitionData = leaderId + ";";
                 for (int follower : followers) {
                     partitionData += follower + ",";
                 }
-
-                nodes.put(partitionPath, partitionData);
+                nodes.put(topicPath + "/partitions/" + i, partitionData);
             }
             zkClient.createPersistentNodes(nodes);
             LOGGER.info("Created topic " + topic + " with " + numPartitions + " partitions");
 
-            // Add topic to broker's metadata
-            topics.put(topic, partitions);
+            // Add topic to broker's metadata. A notice can load the topic on a request thread once it is in
+            // ZooKeeper, and loadTopic holds this lock, so only the first of the two opens the partitions.
+            synchronized (this) {
+                if (!topics.containsKey(topic)) {
+                    List<Partition> partitions = new ArrayList<>();
+                    for (int i = 0; i < numPartitions; i++) {
+                        String partitionDir = topicDir + File.separator + i;
+                        new File(partitionDir).mkdirs();
+                        partitions.add(new Partition(i, leaders.get(i), followerLists.get(i), partitionDir));
+                    }
+                    topics.put(topic, partitions);
+                }
+            }
 
             // Reply only after the other brokers load the topic, so a produce to any partition right after
             // success finds it. A broker that misses the deadline still gets success, because the topic is
-            // already in ZooKeeper and the broker loads it from there when it restarts.
+            // already in ZooKeeper, and the controller sends that broker every topic again until it has them.
             Map<Integer, Future<Boolean>> acks = new HashMap<>();
-            for (int brokerId : brokerIds) {
-                if (brokerId != this.brokerId) {
-                    acks.put(brokerId, notifyBrokerOfTopic(brokerId, topic));
+            for (int otherId : brokerIds) {
+                if (otherId != this.brokerId) {
+                    acks.put(otherId, notifyBroker(otherId, List.of(topic)));
                 }
             }
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
@@ -1173,6 +1383,10 @@ public class SimpleKafkaBroker {
                 }
                 if (!loaded) {
                     LOGGER.warning("Broker " + ack.getKey() + " did not confirm loading topic " + topic + " within 5 s");
+                    Long registration = brokerRegistrations.get(ack.getKey());
+                    if (registration != null) {
+                        noticeMissed(ack.getKey(), registration);
+                    }
                 }
             }
             return true;

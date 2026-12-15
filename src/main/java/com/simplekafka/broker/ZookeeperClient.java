@@ -122,6 +122,13 @@ public class ZookeeperClient implements Watcher {
     }
 
     /**
+     * Get data from a node, and fill stat with the node's metadata as of that read
+     */
+    public String getData(String path, Stat stat) throws KeeperException, InterruptedException {
+        return new String(zooKeeper.getData(path, false, stat));
+    }
+
+    /**
      * Set data for a node
      */
     public void setData(String path, String data) throws KeeperException, InterruptedException {
@@ -137,6 +144,14 @@ public class ZookeeperClient implements Watcher {
         } catch (KeeperException.NoNodeException e) {
             return new ArrayList<>();
         }
+    }
+
+    /**
+     * Get children of a path, and call watcher once when they next change. ZooKeeper keeps one watch per watcher
+     * object and path, so reading again with the same watcher before it fires sets no second watch.
+     */
+    public List<String> getChildren(String path, Watcher watcher) throws KeeperException, InterruptedException {
+        return zooKeeper.getChildren(path, watcher);
     }
 
     /**
@@ -161,31 +176,6 @@ public class ZookeeperClient implements Watcher {
             }
         } catch (Exception e) {
             LOGGER.log(Level.WARNING, "Failed to create path: " + path, e);
-        }
-    }
-
-    /**
-     * Watch for children changes
-     */
-    public void watchChildren(String path, ChildrenCallback callback) {
-        try {
-            List<String> children = zooKeeper.getChildren(path, event -> {
-                if (event.getType() == Watcher.Event.EventType.NodeChildrenChanged) {
-                    try {
-                        List<String> newChildren = zooKeeper.getChildren(path, event2 -> {
-                            if (event2.getType() == Watcher.Event.EventType.NodeChildrenChanged) {
-                                watchChildren(path, callback);
-                            }
-                        });
-                        callback.onChildrenChanged(newChildren);
-                    } catch (Exception e) {
-                        LOGGER.log(Level.SEVERE, "Error processing children changed event", e);
-                    }
-                }
-            });
-            callback.onChildrenChanged(children);
-        } catch (Exception e) {
-            LOGGER.log(Level.SEVERE, "Failed to watch children for path: " + path, e);
         }
     }
 
@@ -242,13 +232,6 @@ public class ZookeeperClient implements Watcher {
                 LOGGER.log(Level.SEVERE, "Failed to reconnect to ZooKeeper", e);
             }
         }
-    }
-
-    /**
-     * Callback interface for children changes
-     */
-    public interface ChildrenCallback {
-        void onChildrenChanged(List<String> children);
     }
 
     /**

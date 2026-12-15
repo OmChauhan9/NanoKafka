@@ -1,20 +1,24 @@
 package com.simplekafka;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.BindException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -65,6 +69,12 @@ public final class TestCluster implements AutoCloseable {
     }
 
     public void addBroker(int id) throws IOException {
+        int port = startOnFreePort(id);
+        brokerPorts.add(port);
+    }
+
+    /** Starts the broker on a free port, adds it to brokers and returns the port. */
+    private int startOnFreePort(int id) throws IOException {
         // freePort() closes its socket before the broker binds, so another process can take the port in between.
         for (int attempt = 1; ; attempt++) {
             int port = freePort();
@@ -77,9 +87,12 @@ public final class TestCluster implements AutoCloseable {
                 }
                 continue;
             }
-            brokers.add(broker);
-            brokerPorts.add(port);
-            return;
+            if (id <= brokers.size()) {
+                brokers.set(id - 1, broker);
+            } else {
+                brokers.add(broker);
+            }
+            return port;
         }
     }
 
@@ -91,6 +104,21 @@ public final class TestCluster implements AutoCloseable {
         SimpleKafkaBroker broker = new SimpleKafkaBroker(brokerId, "localhost", port(brokerId), zkFactory.getLocalPort());
         broker.start();
         brokers.set(brokerId - 1, broker);
+    }
+
+
+    /** Starts a stopped broker again under the same id, on a port it has not used before. */
+    public void restartBrokerOnNewPort(int brokerId) throws IOException {
+        int oldPort = port(brokerId);
+        int port = startOnFreePort(brokerId);
+        if (port == oldPort) {
+            throw new IllegalStateException("broker " + brokerId + " got its old port " + port + " back");
+        }
+        brokerPorts.set(brokerId - 1, port);
+    }
+
+    public SimpleKafkaBroker broker(int brokerId) {
+        return brokers.get(brokerId - 1);
     }
 
     public int port(int brokerId) {
@@ -121,6 +149,76 @@ public final class TestCluster implements AutoCloseable {
     /** Sends one raw request to one broker, bypassing the client's leader routing. */
     public ByteBuffer request(int brokerId, ByteBuffer request) throws IOException {
         return Protocol.call("localhost", port(brokerId), request);
+    }
+
+    /** Sends a create-topic request to one broker on another thread. */
+    public CompletableFuture<ByteBuffer> createAsync(int brokerId, String topic, int partitions,
+            short replicationFactor) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return request(brokerId, Protocol.encodeCreateTopicRequest(topic, partitions, replicationFactor));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        });
+    }
+
+    /** Waits up to 30 s for a create's reply and checks that it reports success. */
+    public static void assertCreated(CompletableFuture<ByteBuffer> created) throws Exception {
+        ByteBuffer response = created.get(30, TimeUnit.SECONDS);
+        assertEquals(Protocol.CREATE_TOPIC_RESPONSE, response.get(), "response type");
+        assertEquals(0, response.get(), "create status");
+    }
+
+    /** Waits until the ZooKeeper node exists. */
+    public static void awaitNode(ZooKeeper zk, String path) {
+        await(path + " in ZooKeeper", () -> {
+            try {
+                return zk.exists(path, false) != null;
+            } catch (Exception e) {
+                return false;
+            }
+        });
+    }
+
+    /** Waits until the ZooKeeper node is gone. */
+    public static void awaitNoNode(ZooKeeper zk, String path) {
+        await(path + " gone from ZooKeeper", () -> {
+            try {
+                return zk.exists(path, false) == null;
+            } catch (Exception e) {
+                return false;
+            }
+        });
+    }
+
+    /** A partition node's data as the controller writes it: the leader, then each follower. */
+    public static byte[] partitionData(int leader, int... followers) {
+        StringBuilder data = new StringBuilder().append(leader).append(';');
+        for (int follower : followers) {
+            data.append(follower).append(',');
+        }
+        return data.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** The leader named by a partition node's data. */
+    public static int leaderIn(byte[] partitionData) {
+        return Integer.parseInt(new String(partitionData, StandardCharsets.UTF_8).split(";")[0]);
+    }
+
+    /** The replicas named by a partition node's data, leader first. */
+    public static List<Integer> replicasIn(byte[] partitionData) {
+        String[] parts = new String(partitionData, StandardCharsets.UTF_8).split(";");
+        List<Integer> replicas = new ArrayList<>();
+        replicas.add(Integer.parseInt(parts[0]));
+        if (parts.length > 1) {
+            for (String follower : parts[1].split(",")) {
+                if (!follower.isEmpty()) {
+                    replicas.add(Integer.parseInt(follower));
+                }
+            }
+        }
+        return replicas;
     }
 
     /**
@@ -155,9 +253,7 @@ public final class TestCluster implements AutoCloseable {
     public List<String> disagreementsWithZooKeeper(ZooKeeper zk, String topic, int... brokerIds) throws Exception {
         Map<Integer, Integer> zkLeaders = new HashMap<>();
         for (String id : zk.getChildren("/topics/" + topic + "/partitions", false)) {
-            String data = new String(zk.getData("/topics/" + topic + "/partitions/" + id, false, null),
-                    StandardCharsets.UTF_8);
-            zkLeaders.put(Integer.parseInt(id), Integer.parseInt(data.split(";")[0]));
+            zkLeaders.put(Integer.parseInt(id), leaderIn(zk.getData("/topics/" + topic + "/partitions/" + id, false, null)));
         }
         List<String> registered = zk.getChildren("/brokers", false);
         List<String> found = new ArrayList<>();
@@ -200,6 +296,17 @@ public final class TestCluster implements AutoCloseable {
             found = disagreementsWithZooKeeper(zk, topic, brokerIds);
         }
         return found;
+    }
+
+    /** Waits until the broker's metadata lists exactly count brokers. */
+    public void awaitBrokersListed(int brokerId, int count) {
+        await("broker " + brokerId + " to list " + count + " brokers", () -> {
+            try {
+                return client(brokerId).getBrokers().size() == count;
+            } catch (IOException e) {
+                return false;
+            }
+        });
     }
 
     public void awaitTopicEverywhere(String topic) {
